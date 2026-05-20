@@ -107,13 +107,16 @@ class TrayApp : ApplicationContext
     private readonly TrayMessageWindow _messageWindow;
     private readonly UpdateChecker _updateChecker = new();
     private readonly WindowsFormsSynchronizationContext _syncCtx = new();
+    private readonly AppConfig _config;
     private ToolStripMenuItem _updateItem = null!;
     private ToolStripMenuItem _pauseItem = null!;
+    private ToolStripMenuItem _containerItem = null!;
     private ToolStripMenuItem _statusItem = null!;
 
     public TrayApp()
     {
-        _service = new RedirectService();
+        _config = AppConfig.Load();
+        _service = new RedirectService(_config);
 
         _trayIcon = new NotifyIcon
         {
@@ -162,6 +165,9 @@ class TrayApp : ApplicationContext
             _trayIcon.Text = _pauseItem.Checked ? "Edge PWA Redirector (Paused)" : "Edge PWA Redirector";
         };
 
+        _containerItem = new ToolStripMenuItem(GetContainerItemText());
+        _containerItem.Click += OnContainerItemClick;
+
         _statusItem = new ToolStripMenuItem("No redirects yet") { Enabled = false };
 
         var menu = new ContextMenuStrip();
@@ -169,6 +175,7 @@ class TrayApp : ApplicationContext
         menu.Items.Add(_updateItem);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(_pauseItem);
+        menu.Items.Add(_containerItem);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(_statusItem);
         menu.Items.Add(new ToolStripSeparator());
@@ -187,6 +194,22 @@ class TrayApp : ApplicationContext
         };
 
         return menu;
+    }
+
+    private string GetContainerItemText() =>
+        string.IsNullOrWhiteSpace(_config.FirefoxContainer)
+            ? "Firefox Container..."
+            : $"Firefox Container: {_config.FirefoxContainer}";
+
+    private void OnContainerItemClick(object? sender, EventArgs e)
+    {
+        using var dlg = new FirefoxContainerDialog(_config.FirefoxContainer);
+        if (dlg.ShowDialog() == DialogResult.OK)
+        {
+            _config.FirefoxContainer = string.IsNullOrWhiteSpace(dlg.ContainerName) ? null : dlg.ContainerName;
+            _config.Save();
+            _containerItem.Text = GetContainerItemText();
+        }
     }
 
     private void RefreshUpdateItem()
@@ -411,6 +434,9 @@ class RedirectService
     private System.Threading.Timer? _pwaRefreshTimer;
     private string? _lastUrl;
     private DateTime _lastTime;
+    private readonly AppConfig _config;
+
+    public RedirectService(AppConfig config) => _config = config;
 
     public bool Paused { get => _paused; set => _paused = value; }
 
@@ -679,7 +705,11 @@ class RedirectService
         {
             Log($"redirect url='{url}'");
             lock (_lock) { _lastUrl = url; _lastTime = DateTime.Now; }
-            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+            var container = _config.FirefoxContainer;
+            var launchUrl = !string.IsNullOrWhiteSpace(container)
+                ? $"ext+container:name={Uri.EscapeDataString(container)}&url={Uri.EscapeDataString(url)}"
+                : url;
+            Process.Start(new ProcessStartInfo(launchUrl) { UseShellExecute = true });
         }
 
         // Attempt UIA close first while the window is still visible — SW_HIDE can break
@@ -810,5 +840,62 @@ class RedirectService
         public IntPtr lParam;
         public uint time;
         public int x, y;
+    }
+}
+
+class AppConfig
+{
+    private static readonly string ConfigPath = System.IO.Path.Combine(Program.LogDir, "config.json");
+
+    public string? FirefoxContainer { get; set; }
+
+    public static AppConfig Load()
+    {
+        try
+        {
+            if (System.IO.File.Exists(ConfigPath))
+                return JsonSerializer.Deserialize<AppConfig>(System.IO.File.ReadAllText(ConfigPath)) ?? new();
+        }
+        catch { }
+        return new();
+    }
+
+    public void Save()
+    {
+        try
+        {
+            System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(ConfigPath)!);
+            System.IO.File.WriteAllText(ConfigPath, JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true }));
+        }
+        catch { }
+    }
+}
+
+class FirefoxContainerDialog : Form
+{
+    public string ContainerName => _textBox.Text.Trim();
+    private readonly TextBox _textBox;
+
+    public FirefoxContainerDialog(string? currentName)
+    {
+        Text = "Firefox Container";
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        MaximizeBox = false;
+        MinimizeBox = false;
+        StartPosition = FormStartPosition.CenterScreen;
+        ClientSize = new Size(340, 120);
+
+        var label = new Label
+        {
+            Text = "Open redirected links in this Firefox container\n(leave blank to use the default browser normally):",
+            Left = 12, Top = 12, Width = 316, AutoSize = true
+        };
+        _textBox = new TextBox { Left = 12, Top = 54, Width = 316, Text = currentName ?? "" };
+        var ok     = new Button { Text = "OK",     Left = 168, Top = 84, Width = 75, DialogResult = DialogResult.OK };
+        var cancel = new Button { Text = "Cancel", Left = 252, Top = 84, Width = 75, DialogResult = DialogResult.Cancel };
+
+        Controls.AddRange(new Control[] { label, _textBox, ok, cancel });
+        AcceptButton = ok;
+        CancelButton = cancel;
     }
 }
