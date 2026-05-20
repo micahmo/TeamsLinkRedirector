@@ -642,15 +642,38 @@ class RedirectService
 
     private static void OpenInFirefoxContainer(string firefox, string container, string url)
     {
-        // Firefox treats ext+container: from the command line as a search query because it only
-        // allows hard-coded safe protocols from external sources. Navigating to it from within a
-        // page goes through Firefox's extension protocol handler lookup, so we bounce through a
-        // temporary HTML file whose JS immediately redirects to the real ext+container: URL.
         var containerUrl = $"ext+container:name={Uri.EscapeDataString(container)}&url={Uri.EscapeDataString(url)}";
-        var tmp = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "epr_container_redirect.html");
-        System.IO.File.WriteAllText(tmp,
-            $"<!DOCTYPE html><script>location.replace({JsonSerializer.Serialize(containerUrl)})</script>");
-        Process.Start(new ProcessStartInfo(firefox) { Arguments = $"\"{tmp}\"", UseShellExecute = false });
+
+        // Firefox blocks ext+container: from the command line (treated as search) and from
+        // file:// pages (security restriction). An HTTP 302 redirect goes through Firefox's full
+        // navigation stack including extension protocol handlers. We spin up a one-shot TCP server,
+        // point Firefox at http://127.0.0.1:PORT/, and immediately redirect to ext+container:.
+        // TcpListener requires no admin rights or URL prefix registration unlike HttpListener.
+        var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+
+        Task.Run(async () =>
+        {
+            try
+            {
+                using var client = await listener.AcceptTcpClientAsync();
+                using var stream = client.GetStream();
+                var buf = new byte[4096];
+                await stream.ReadAsync(buf, 0, buf.Length);
+                var responseBytes = Encoding.ASCII.GetBytes(
+                    $"HTTP/1.1 302 Found\r\nLocation: {containerUrl}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                await stream.WriteAsync(responseBytes, 0, responseBytes.Length);
+            }
+            catch { }
+            finally { listener.Stop(); }
+        });
+
+        Process.Start(new ProcessStartInfo(firefox)
+        {
+            Arguments = $"http://127.0.0.1:{port}/",
+            UseShellExecute = false
+        });
     }
 
     private static bool IsTransientUrl(string url) =>
