@@ -644,55 +644,74 @@ class RedirectService
     {
         var containerUrl = $"ext+container:name={Uri.EscapeDataString(container)}&url={Uri.EscapeDataString(url)}";
 
-        // Firefox blocks ext+container: from the command line (search fallback) and from file://
-        // pages (security). An HTTP redirect goes through Firefox's full navigation pipeline where
-        // the Multi-Account Containers extension intercepts it. We use HttpListener (http.sys) with
-        // http://localhost which is pre-reserved for all users — no admin rights or firewall rules
-        // needed, unlike a raw TcpListener which Windows Defender blocks even on loopback.
-        int port;
-        using (var probe = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0))
+        // HTTP server approaches (TcpListener, HttpListener) are blocked by Windows Defender even
+        // on loopback. Instead we use the same UIA approach we already use for Edge: find Firefox's
+        // address bar, set the ext+container: URL via ValuePattern, and press Enter. This is
+        // equivalent to the user typing it manually — the only navigation path the extension intercepts.
+        IntPtr hwnd = FindFirefoxWindow();
+        if (hwnd == IntPtr.Zero)
         {
-            probe.Start();
-            port = ((System.Net.IPEndPoint)probe.LocalEndpoint).Port;
+            Process.Start(new ProcessStartInfo(firefox) { UseShellExecute = false });
+            for (int i = 0; i < 20 && hwnd == IntPtr.Zero; i++)
+            {
+                Thread.Sleep(500);
+                hwnd = FindFirefoxWindow();
+            }
+            if (hwnd == IntPtr.Zero) { Log("container-no-window"); return; }
+            Thread.Sleep(3000); // wait for Multi-Account Containers extension to finish loading
+            hwnd = FindFirefoxWindow();
+            if (hwnd == IntPtr.Zero) { Log("container-lost-window"); return; }
         }
 
-        var listener = new System.Net.HttpListener();
-        listener.Prefixes.Add($"http://localhost:{port}/");
+        ShowWindow(hwnd, 9); // SW_RESTORE
+        SetForegroundWindow(hwnd);
+        Thread.Sleep(200);
+
+        // Ctrl+T: open a new tab so we don't clobber the current page
+        keybd_event(0x11, 0, 0, UIntPtr.Zero); // VK_CONTROL down
+        keybd_event(0x54, 0, 0, UIntPtr.Zero); // 'T' down
+        keybd_event(0x54, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+        keybd_event(0x11, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+        Thread.Sleep(400);
+
+        hwnd = FindFirefoxWindow();
+        if (hwnd == IntPtr.Zero) { Log("container-lost-window-after-ctrl-t"); return; }
+
         try
         {
-            listener.Start();
-            Log($"container-listener-ok port={port}");
-        }
-        catch (Exception ex)
-        {
-            Log($"container-listener-fail: {ex.Message}; falling back to direct launch");
-            Process.Start(new ProcessStartInfo(firefox) { Arguments = containerUrl, UseShellExecute = false });
-            return;
-        }
-
-        Task.Run(async () =>
-        {
-            try
+            var root = AutomationElement.FromHandle(hwnd);
+            AutomationElement? addrBar = null;
+            foreach (var name in new[] { "Search or enter address", "Address bar", "Location" })
             {
-                var ctx = await listener.GetContextAsync();
-                Log($"container-request-received");
-                ctx.Response.StatusCode = 302;
-                ctx.Response.Headers["Location"] = containerUrl;
-                ctx.Response.ContentLength64 = 0;
-                ctx.Response.Close();
-                Log($"container-redirect-sent target={containerUrl}");
+                addrBar = root.FindFirst(TreeScope.Descendants, new AndCondition(
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit),
+                    new PropertyCondition(AutomationElement.NameProperty, name)));
+                if (addrBar != null) { Log($"container-addrbar name={name}"); break; }
             }
-            catch (Exception ex) { Log($"container-serve-fail: {ex.Message}"); }
-            finally { try { listener.Stop(); } catch { } }
-        });
 
-        var launchUrl = $"http://localhost:{port}/";
-        Log($"container-launch url={launchUrl}");
-        Process.Start(new ProcessStartInfo(firefox)
-        {
-            Arguments = launchUrl,
-            UseShellExecute = false
-        });
+            if (addrBar?.GetCurrentPattern(ValuePattern.Pattern) is ValuePattern vp)
+            {
+                addrBar.SetFocus();
+                vp.SetValue(containerUrl);
+                Thread.Sleep(100);
+                PostMessage(hwnd, WM_KEYDOWN, (IntPtr)0x0D, IntPtr.Zero);
+                PostMessage(hwnd, WM_KEYUP, (IntPtr)0x0D, IntPtr.Zero);
+                Log("container-navigation-sent");
+            }
+            else
+            {
+                Log("container-addrbar-not-found");
+            }
+        }
+        catch (Exception ex) { Log($"container-uia-error: {ex.Message}"); }
+    }
+
+    private static IntPtr FindFirefoxWindow()
+    {
+        foreach (var p in Process.GetProcessesByName("firefox"))
+            if (p.MainWindowHandle != IntPtr.Zero)
+                return p.MainWindowHandle;
+        return IntPtr.Zero;
     }
 
     private static bool IsTransientUrl(string url) =>
@@ -911,6 +930,9 @@ class RedirectService
     [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
     [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+    private const uint KEYEVENTF_KEYUP = 0x0002;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct MSG
