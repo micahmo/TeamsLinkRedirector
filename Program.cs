@@ -640,6 +640,19 @@ class RedirectService
         return null;
     }
 
+    private static void OpenInFirefoxContainer(string firefox, string container, string url)
+    {
+        // Firefox treats ext+container: from the command line as a search query because it only
+        // allows hard-coded safe protocols from external sources. Navigating to it from within a
+        // page goes through Firefox's extension protocol handler lookup, so we bounce through a
+        // temporary HTML file whose JS immediately redirects to the real ext+container: URL.
+        var containerUrl = $"ext+container:name={Uri.EscapeDataString(container)}&url={Uri.EscapeDataString(url)}";
+        var tmp = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "epr_container_redirect.html");
+        System.IO.File.WriteAllText(tmp,
+            $"<!DOCTYPE html><script>location.replace({JsonSerializer.Serialize(containerUrl)})</script>");
+        Process.Start(new ProcessStartInfo(firefox) { Arguments = $"\"{tmp}\"", UseShellExecute = false });
+    }
+
     private static bool IsTransientUrl(string url) =>
         url.StartsWith("about:") ||
         url.Contains("safelinks") ||
@@ -726,12 +739,11 @@ class RedirectService
             var container = _config.FirefoxContainer;
             if (!string.IsNullOrWhiteSpace(container))
             {
-                var containerUrl = $"ext+container:name={Uri.EscapeDataString(container)}&url={Uri.EscapeDataString(url)}";
                 var firefox = FindFirefox();
                 if (firefox != null)
-                    Process.Start(new ProcessStartInfo(firefox) { Arguments = containerUrl, UseShellExecute = false });
+                    OpenInFirefoxContainer(firefox, container, url);
                 else
-                    Process.Start(new ProcessStartInfo(containerUrl) { UseShellExecute = true });
+                    Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
             }
             else
             {
