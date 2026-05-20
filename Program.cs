@@ -622,6 +622,24 @@ class RedirectService
         return false;
     }
 
+    private static string? FindFirefox()
+    {
+        using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+            @"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\firefox.exe");
+        if (key?.GetValue(null) is string regPath && System.IO.File.Exists(regPath))
+            return regPath;
+
+        foreach (var dir in new[] {
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86)
+        })
+        {
+            var path = System.IO.Path.Combine(dir, "Mozilla Firefox", "firefox.exe");
+            if (System.IO.File.Exists(path)) return path;
+        }
+        return null;
+    }
+
     private static bool IsTransientUrl(string url) =>
         url.StartsWith("about:") ||
         url.Contains("safelinks") ||
@@ -706,10 +724,19 @@ class RedirectService
             Log($"redirect url='{url}'");
             lock (_lock) { _lastUrl = url; _lastTime = DateTime.Now; }
             var container = _config.FirefoxContainer;
-            var launchUrl = !string.IsNullOrWhiteSpace(container)
-                ? $"ext+container:name={Uri.EscapeDataString(container)}&url={Uri.EscapeDataString(url)}"
-                : url;
-            Process.Start(new ProcessStartInfo(launchUrl) { UseShellExecute = true });
+            if (!string.IsNullOrWhiteSpace(container))
+            {
+                var containerUrl = $"ext+container:name={Uri.EscapeDataString(container)}&url={Uri.EscapeDataString(url)}";
+                var firefox = FindFirefox();
+                if (firefox != null)
+                    Process.Start(new ProcessStartInfo(firefox) { Arguments = containerUrl, UseShellExecute = false });
+                else
+                    Process.Start(new ProcessStartInfo(containerUrl) { UseShellExecute = true });
+            }
+            else
+            {
+                Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+            }
         }
 
         // Attempt UIA close first while the window is still visible — SW_HIDE can break
