@@ -644,34 +644,53 @@ class RedirectService
     {
         var containerUrl = $"ext+container:name={Uri.EscapeDataString(container)}&url={Uri.EscapeDataString(url)}";
 
-        // Firefox blocks ext+container: from the command line (treated as search) and from
-        // file:// pages (security restriction). An HTTP 302 redirect goes through Firefox's full
-        // navigation stack including extension protocol handlers. We spin up a one-shot TCP server,
-        // point Firefox at http://127.0.0.1:PORT/, and immediately redirect to ext+container:.
-        // TcpListener requires no admin rights or URL prefix registration unlike HttpListener.
-        var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
-        listener.Start();
-        int port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+        // Firefox blocks ext+container: from the command line (search fallback) and from file://
+        // pages (security). An HTTP redirect goes through Firefox's full navigation pipeline where
+        // the Multi-Account Containers extension intercepts it. We use HttpListener (http.sys) with
+        // http://localhost which is pre-reserved for all users — no admin rights or firewall rules
+        // needed, unlike a raw TcpListener which Windows Defender blocks even on loopback.
+        int port;
+        using (var probe = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0))
+        {
+            probe.Start();
+            port = ((System.Net.IPEndPoint)probe.LocalEndpoint).Port;
+        }
+
+        var listener = new System.Net.HttpListener();
+        listener.Prefixes.Add($"http://localhost:{port}/");
+        try
+        {
+            listener.Start();
+            Log($"container-listener-ok port={port}");
+        }
+        catch (Exception ex)
+        {
+            Log($"container-listener-fail: {ex.Message}; falling back to direct launch");
+            Process.Start(new ProcessStartInfo(firefox) { Arguments = containerUrl, UseShellExecute = false });
+            return;
+        }
 
         Task.Run(async () =>
         {
             try
             {
-                using var client = await listener.AcceptTcpClientAsync();
-                using var stream = client.GetStream();
-                var buf = new byte[4096];
-                await stream.ReadAsync(buf, 0, buf.Length);
-                var responseBytes = Encoding.ASCII.GetBytes(
-                    $"HTTP/1.1 302 Found\r\nLocation: {containerUrl}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                await stream.WriteAsync(responseBytes, 0, responseBytes.Length);
+                var ctx = await listener.GetContextAsync();
+                Log($"container-request-received");
+                ctx.Response.StatusCode = 302;
+                ctx.Response.Headers["Location"] = containerUrl;
+                ctx.Response.ContentLength64 = 0;
+                ctx.Response.Close();
+                Log($"container-redirect-sent target={containerUrl}");
             }
-            catch { }
-            finally { listener.Stop(); }
+            catch (Exception ex) { Log($"container-serve-fail: {ex.Message}"); }
+            finally { try { listener.Stop(); } catch { } }
         });
 
+        var launchUrl = $"http://localhost:{port}/";
+        Log($"container-launch url={launchUrl}");
         Process.Start(new ProcessStartInfo(firefox)
         {
-            Arguments = $"http://127.0.0.1:{port}/",
+            Arguments = launchUrl,
             UseShellExecute = false
         });
     }
