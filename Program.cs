@@ -107,16 +107,13 @@ class TrayApp : ApplicationContext
     private readonly TrayMessageWindow _messageWindow;
     private readonly UpdateChecker _updateChecker = new();
     private readonly WindowsFormsSynchronizationContext _syncCtx = new();
-    private readonly AppConfig _config;
     private ToolStripMenuItem _updateItem = null!;
     private ToolStripMenuItem _pauseItem = null!;
-    private ToolStripMenuItem _containerItem = null!;
     private ToolStripMenuItem _statusItem = null!;
 
     public TrayApp()
     {
-        _config = AppConfig.Load();
-        _service = new RedirectService(_config);
+        _service = new RedirectService();
 
         _trayIcon = new NotifyIcon
         {
@@ -165,9 +162,6 @@ class TrayApp : ApplicationContext
             _trayIcon.Text = _pauseItem.Checked ? "Edge PWA Redirector (Paused)" : "Edge PWA Redirector";
         };
 
-        _containerItem = new ToolStripMenuItem(GetContainerItemText());
-        _containerItem.Click += OnContainerItemClick;
-
         _statusItem = new ToolStripMenuItem("No redirects yet") { Enabled = false };
 
         var menu = new ContextMenuStrip();
@@ -175,7 +169,6 @@ class TrayApp : ApplicationContext
         menu.Items.Add(_updateItem);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(_pauseItem);
-        menu.Items.Add(_containerItem);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(_statusItem);
         menu.Items.Add(new ToolStripSeparator());
@@ -194,22 +187,6 @@ class TrayApp : ApplicationContext
         };
 
         return menu;
-    }
-
-    private string GetContainerItemText() =>
-        string.IsNullOrWhiteSpace(_config.FirefoxContainer)
-            ? "Firefox Container..."
-            : $"Firefox Container: {_config.FirefoxContainer}";
-
-    private void OnContainerItemClick(object? sender, EventArgs e)
-    {
-        using var dlg = new FirefoxContainerDialog(_config.FirefoxContainer);
-        if (dlg.ShowDialog() == DialogResult.OK)
-        {
-            _config.FirefoxContainer = string.IsNullOrWhiteSpace(dlg.ContainerName) ? null : dlg.ContainerName;
-            _config.Save();
-            _containerItem.Text = GetContainerItemText();
-        }
     }
 
     private void RefreshUpdateItem()
@@ -434,9 +411,6 @@ class RedirectService
     private System.Threading.Timer? _pwaRefreshTimer;
     private string? _lastUrl;
     private DateTime _lastTime;
-    private readonly AppConfig _config;
-
-    public RedirectService(AppConfig config) => _config = config;
 
     public bool Paused { get => _paused; set => _paused = value; }
 
@@ -622,109 +596,6 @@ class RedirectService
         return false;
     }
 
-    private static string? FindFirefox()
-    {
-        using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
-            @"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\firefox.exe");
-        if (key?.GetValue(null) is string regPath && System.IO.File.Exists(regPath))
-            return regPath;
-
-        foreach (var dir in new[] {
-            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
-            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86)
-        })
-        {
-            var path = System.IO.Path.Combine(dir, "Mozilla Firefox", "firefox.exe");
-            if (System.IO.File.Exists(path)) return path;
-        }
-        return null;
-    }
-
-    private static void OpenInFirefoxContainer(string firefox, string container, string url)
-    {
-        var containerUrl = $"ext+container:name={Uri.EscapeDataString(container)}&url={Uri.EscapeDataString(url)}";
-
-        // HTTP server approaches (TcpListener, HttpListener) are blocked by Windows Defender even
-        // on loopback. Instead we use the same UIA approach we already use for Edge: find Firefox's
-        // address bar, set the ext+container: URL via ValuePattern, and press Enter. This is
-        // equivalent to the user typing it manually — the only navigation path the extension intercepts.
-        IntPtr hwnd = FindFirefoxWindow();
-        if (hwnd == IntPtr.Zero)
-        {
-            Process.Start(new ProcessStartInfo(firefox) { UseShellExecute = false });
-            for (int i = 0; i < 20 && hwnd == IntPtr.Zero; i++)
-            {
-                Thread.Sleep(500);
-                hwnd = FindFirefoxWindow();
-            }
-            if (hwnd == IntPtr.Zero) { Log("container-no-window"); return; }
-            Thread.Sleep(3000); // wait for Multi-Account Containers extension to finish loading
-            hwnd = FindFirefoxWindow();
-            if (hwnd == IntPtr.Zero) { Log("container-lost-window"); return; }
-        }
-
-        ShowWindow(hwnd, 9); // SW_RESTORE
-        SetForegroundWindow(hwnd);
-        Thread.Sleep(200);
-
-        // Ctrl+T: open a new tab so we don't clobber the current page
-        keybd_event(0x11, 0, 0, UIntPtr.Zero); // VK_CONTROL
-        keybd_event(0x54, 0, 0, UIntPtr.Zero); // T
-        keybd_event(0x54, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
-        keybd_event(0x11, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
-        Thread.Sleep(400);
-
-        hwnd = FindFirefoxWindow();
-        if (hwnd == IntPtr.Zero) { Log("container-lost-window-after-ctrl-t"); return; }
-
-        // Ctrl+L: focus the address bar (works in every Firefox version/locale)
-        keybd_event(0x11, 0, 0, UIntPtr.Zero); // VK_CONTROL
-        keybd_event(0x4C, 0, 0, UIntPtr.Zero); // L
-        keybd_event(0x4C, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
-        keybd_event(0x11, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
-        Thread.Sleep(200);
-
-        // Ask UIA for the focused element — guaranteed to be the address bar after Ctrl+L
-        // without relying on a locale-specific name.
-        var addrBar = AutomationElement.FocusedElement;
-        Log($"container-focused type={addrBar?.Current.ControlType.ProgrammaticName} name=\"{addrBar?.Current.Name}\"");
-
-        bool valueSet = false;
-        if (addrBar?.GetCurrentPattern(ValuePattern.Pattern) is ValuePattern vp)
-        {
-            try { vp.SetValue(containerUrl); valueSet = true; Log("container-value-set"); }
-            catch (Exception ex) { Log($"container-setvalue-fail: {ex.Message}"); }
-        }
-
-        if (!valueSet)
-        {
-            // ValuePattern unavailable or failed — paste from clipboard instead
-            Log("container-clipboard-fallback");
-            var ct = new Thread(() => { try { Clipboard.SetText(containerUrl); } catch { } });
-            ct.SetApartmentState(ApartmentState.STA);
-            ct.Start(); ct.Join(1000);
-            keybd_event(0x11, 0, 0, UIntPtr.Zero); keybd_event(0x41, 0, 0, UIntPtr.Zero); // Ctrl+A
-            keybd_event(0x41, 0, KEYEVENTF_KEYUP, UIntPtr.Zero); keybd_event(0x11, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
-            Thread.Sleep(50);
-            keybd_event(0x11, 0, 0, UIntPtr.Zero); keybd_event(0x56, 0, 0, UIntPtr.Zero); // Ctrl+V
-            keybd_event(0x56, 0, KEYEVENTF_KEYUP, UIntPtr.Zero); keybd_event(0x11, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
-            Thread.Sleep(100);
-        }
-
-        SetForegroundWindow(hwnd);
-        keybd_event(0x0D, 0, 0, UIntPtr.Zero); // Enter
-        keybd_event(0x0D, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
-        Log("container-enter-sent");
-    }
-
-    private static IntPtr FindFirefoxWindow()
-    {
-        foreach (var p in Process.GetProcessesByName("firefox"))
-            if (p.MainWindowHandle != IntPtr.Zero)
-                return p.MainWindowHandle;
-        return IntPtr.Zero;
-    }
-
     private static bool IsTransientUrl(string url) =>
         url.StartsWith("about:") ||
         url.Contains("safelinks") ||
@@ -808,19 +679,7 @@ class RedirectService
         {
             Log($"redirect url='{url}'");
             lock (_lock) { _lastUrl = url; _lastTime = DateTime.Now; }
-            var container = _config.FirefoxContainer;
-            if (!string.IsNullOrWhiteSpace(container))
-            {
-                var firefox = FindFirefox();
-                if (firefox != null)
-                    OpenInFirefoxContainer(firefox, container, url);
-                else
-                    Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
-            }
-            else
-            {
-                Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
-            }
+            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
         }
 
         // Attempt UIA close first while the window is still visible — SW_HIDE can break
@@ -941,9 +800,6 @@ class RedirectService
     [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
     [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
-    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hWnd);
-    [DllImport("user32.dll")] static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
-    private const uint KEYEVENTF_KEYUP = 0x0002;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct MSG
@@ -954,62 +810,5 @@ class RedirectService
         public IntPtr lParam;
         public uint time;
         public int x, y;
-    }
-}
-
-class AppConfig
-{
-    private static readonly string ConfigPath = System.IO.Path.Combine(Program.LogDir, "config.json");
-
-    public string? FirefoxContainer { get; set; }
-
-    public static AppConfig Load()
-    {
-        try
-        {
-            if (System.IO.File.Exists(ConfigPath))
-                return JsonSerializer.Deserialize<AppConfig>(System.IO.File.ReadAllText(ConfigPath)) ?? new();
-        }
-        catch { }
-        return new();
-    }
-
-    public void Save()
-    {
-        try
-        {
-            System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(ConfigPath)!);
-            System.IO.File.WriteAllText(ConfigPath, JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true }));
-        }
-        catch { }
-    }
-}
-
-class FirefoxContainerDialog : Form
-{
-    public string ContainerName => _textBox.Text.Trim();
-    private readonly TextBox _textBox;
-
-    public FirefoxContainerDialog(string? currentName)
-    {
-        Text = "Firefox Container";
-        FormBorderStyle = FormBorderStyle.FixedDialog;
-        MaximizeBox = false;
-        MinimizeBox = false;
-        StartPosition = FormStartPosition.CenterScreen;
-        ClientSize = new Size(340, 120);
-
-        var label = new Label
-        {
-            Text = "Open redirected links in this Firefox container\n(leave blank to use the default browser normally):",
-            Left = 12, Top = 12, Width = 316, AutoSize = true
-        };
-        _textBox = new TextBox { Left = 12, Top = 54, Width = 316, Text = currentName ?? "" };
-        var ok     = new Button { Text = "OK",     Left = 168, Top = 84, Width = 75, DialogResult = DialogResult.OK };
-        var cancel = new Button { Text = "Cancel", Left = 252, Top = 84, Width = 75, DialogResult = DialogResult.Cancel };
-
-        Controls.AddRange(new Control[] { label, _textBox, ok, cancel });
-        AcceptButton = ok;
-        CancelButton = cancel;
     }
 }
