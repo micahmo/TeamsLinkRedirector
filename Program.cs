@@ -668,8 +668,8 @@ class RedirectService
         Thread.Sleep(200);
 
         // Ctrl+T: open a new tab so we don't clobber the current page
-        keybd_event(0x11, 0, 0, UIntPtr.Zero); // VK_CONTROL down
-        keybd_event(0x54, 0, 0, UIntPtr.Zero); // 'T' down
+        keybd_event(0x11, 0, 0, UIntPtr.Zero); // VK_CONTROL
+        keybd_event(0x54, 0, 0, UIntPtr.Zero); // T
         keybd_event(0x54, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
         keybd_event(0x11, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
         Thread.Sleep(400);
@@ -677,33 +677,44 @@ class RedirectService
         hwnd = FindFirefoxWindow();
         if (hwnd == IntPtr.Zero) { Log("container-lost-window-after-ctrl-t"); return; }
 
-        try
-        {
-            var root = AutomationElement.FromHandle(hwnd);
-            AutomationElement? addrBar = null;
-            foreach (var name in new[] { "Search or enter address", "Address bar", "Location" })
-            {
-                addrBar = root.FindFirst(TreeScope.Descendants, new AndCondition(
-                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit),
-                    new PropertyCondition(AutomationElement.NameProperty, name)));
-                if (addrBar != null) { Log($"container-addrbar name={name}"); break; }
-            }
+        // Ctrl+L: focus the address bar (works in every Firefox version/locale)
+        keybd_event(0x11, 0, 0, UIntPtr.Zero); // VK_CONTROL
+        keybd_event(0x4C, 0, 0, UIntPtr.Zero); // L
+        keybd_event(0x4C, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+        keybd_event(0x11, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+        Thread.Sleep(200);
 
-            if (addrBar?.GetCurrentPattern(ValuePattern.Pattern) is ValuePattern vp)
-            {
-                addrBar.SetFocus();
-                vp.SetValue(containerUrl);
-                Thread.Sleep(100);
-                PostMessage(hwnd, WM_KEYDOWN, (IntPtr)0x0D, IntPtr.Zero);
-                PostMessage(hwnd, WM_KEYUP, (IntPtr)0x0D, IntPtr.Zero);
-                Log("container-navigation-sent");
-            }
-            else
-            {
-                Log("container-addrbar-not-found");
-            }
+        // Ask UIA for the focused element — guaranteed to be the address bar after Ctrl+L
+        // without relying on a locale-specific name.
+        var addrBar = AutomationElement.FocusedElement;
+        Log($"container-focused type={addrBar?.Current.ControlType.ProgrammaticName} name=\"{addrBar?.Current.Name}\"");
+
+        bool valueSet = false;
+        if (addrBar?.GetCurrentPattern(ValuePattern.Pattern) is ValuePattern vp)
+        {
+            try { vp.SetValue(containerUrl); valueSet = true; Log("container-value-set"); }
+            catch (Exception ex) { Log($"container-setvalue-fail: {ex.Message}"); }
         }
-        catch (Exception ex) { Log($"container-uia-error: {ex.Message}"); }
+
+        if (!valueSet)
+        {
+            // ValuePattern unavailable or failed — paste from clipboard instead
+            Log("container-clipboard-fallback");
+            var ct = new Thread(() => { try { Clipboard.SetText(containerUrl); } catch { } });
+            ct.SetApartmentState(ApartmentState.STA);
+            ct.Start(); ct.Join(1000);
+            keybd_event(0x11, 0, 0, UIntPtr.Zero); keybd_event(0x41, 0, 0, UIntPtr.Zero); // Ctrl+A
+            keybd_event(0x41, 0, KEYEVENTF_KEYUP, UIntPtr.Zero); keybd_event(0x11, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+            Thread.Sleep(50);
+            keybd_event(0x11, 0, 0, UIntPtr.Zero); keybd_event(0x56, 0, 0, UIntPtr.Zero); // Ctrl+V
+            keybd_event(0x56, 0, KEYEVENTF_KEYUP, UIntPtr.Zero); keybd_event(0x11, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+            Thread.Sleep(100);
+        }
+
+        SetForegroundWindow(hwnd);
+        keybd_event(0x0D, 0, 0, UIntPtr.Zero); // Enter
+        keybd_event(0x0D, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+        Log("container-enter-sent");
     }
 
     private static IntPtr FindFirefoxWindow()
