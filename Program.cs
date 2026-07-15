@@ -601,6 +601,31 @@ class RedirectService
         url.Contains("safelinks") ||
         url.Contains("statics.teams.cdn");
 
+    // Extract the real destination from a Microsoft SafeLinks or ATP-safelinks URL.
+    // Both formats embed the destination in the "url=" query parameter, e.g.:
+    //   statics.teams.cdn.office.net/.../atp-safelinks.html?url=ENCODED_URL&...
+    //   *.safelinks.protection.outlook.com/?url=ENCODED_URL&...
+    private static string? ExtractSafelinksDestination(string safeUrl)
+    {
+        try
+        {
+            int idx = safeUrl.IndexOf("?url=", StringComparison.OrdinalIgnoreCase);
+            if (idx < 0) idx = safeUrl.IndexOf("&url=", StringComparison.OrdinalIgnoreCase);
+            if (idx < 0) return null;
+
+            int start = idx + 5;
+            int end = safeUrl.IndexOf('&', start);
+            var encoded = end < 0 ? safeUrl[start..] : safeUrl[start..end];
+            var decoded = Uri.UnescapeDataString(encoded);
+
+            if (Uri.TryCreate(decoded, UriKind.Absolute, out var uri) &&
+                uri.Scheme is "https" or "http")
+                return decoded;
+        }
+        catch { }
+        return null;
+    }
+
     private static bool IsOwnedUrl(string url)
     {
         foreach (var pattern in OwnedUrlPatterns)
@@ -633,6 +658,7 @@ class RedirectService
         Log($"redirect-start hwnd={hwnd}");
 
         string? url = null;
+        bool sawTransient = false;
 
         // Poll for the URL with short initial intervals, backing off to 300ms.
         // Cache the address bar AutomationElement after the first tree walk so
@@ -644,7 +670,7 @@ class RedirectService
         {
             int sleepMs = i == 0 ? 0 : i < 6 ? 100 : i < 11 ? 200 : 300;
             if (sleepMs > 0) Thread.Sleep(sleepMs);
-            if (!IsWindow(hwnd)) return;
+            if (!IsWindow(hwnd)) { Log($"redirect-window-gone i={i}"); return; }
             try
             {
                 if (addrBar == null)
@@ -657,16 +683,48 @@ class RedirectService
                     addrPattern = addrBar?.GetCurrentPattern(ValuePattern.Pattern) as ValuePattern;
                 }
                 var candidate = addrPattern?.Current.Value;
-                if (!string.IsNullOrEmpty(candidate) && !IsTransientUrl(candidate))
+                if (!string.IsNullOrEmpty(candidate))
                 {
-                    url = candidate;
-                    break;
+                    if (!IsTransientUrl(candidate))
+                    {
+                        url = candidate;
+                        break;
+                    }
+                    // Transient (safelinks/ATP) — extract destination from the URL parameter
+                    // so we don't have to wait for DNS resolution or link verification.
+                    var dest = ExtractSafelinksDestination(candidate);
+                    if (dest != null) { url = dest; Log($"redirect-safelinks-extracted dest='{dest}'"); break; }
+                    sawTransient = true;
                 }
             }
             catch { addrBar = null; addrPattern = null; }
         }
 
-        if (!IsWindow(hwnd)) return;
+        // Extended polling for slow DNS / long link-verification: if we saw a transient
+        // safelinks URL but couldn't extract the destination (e.g. query params were
+        // already stripped), keep watching until the final URL appears.
+        if (url == null && sawTransient)
+        {
+            Log("redirect-slow-poll-start");
+            for (int i = 0; i < 60; i++)
+            {
+                Thread.Sleep(1000);
+                if (!IsWindow(hwnd)) { Log($"redirect-slow-poll-window-gone i={i}"); return; }
+                try
+                {
+                    var candidate = ReadAddressBarUrl(hwnd);
+                    if (!string.IsNullOrEmpty(candidate))
+                    {
+                        if (!IsTransientUrl(candidate)) { url = candidate; break; }
+                        var dest = ExtractSafelinksDestination(candidate);
+                        if (dest != null) { url = dest; Log($"redirect-slow-safelinks-extracted dest='{dest}'"); break; }
+                    }
+                }
+                catch { }
+            }
+        }
+
+        if (!IsWindow(hwnd)) { Log("redirect-window-gone-post-loop"); return; }
 
         Log($"redirect-url='{url ?? "null"}'");
         if (url != null && IsAuthUrl(url)) return;
